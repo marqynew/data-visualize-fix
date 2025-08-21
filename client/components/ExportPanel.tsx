@@ -1,11 +1,11 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useRef } from "react";
 import { AppState, ExportSettings } from "@shared/types";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Switch } from "./ui/switch";
 import { Label } from "./ui/label";
-import { FileText, Download, Image, FileSpreadsheet, CheckCircle, AlertCircle, Upload } from "lucide-react";
+import { FileText, Download, Image as ImageIcon, FileSpreadsheet, CheckCircle, AlertCircle, Upload } from "lucide-react";
 import { cn } from "@/lib/utils";
 import jsPDF from "jspdf";
 import html2canvas from "html2canvas";
@@ -98,6 +98,7 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [exportMessage, setExportMessage] = useState('');
+  const exportChartRef = useRef<HTMLDivElement | null>(null);
 
   const { dataSet, chartConfig, exportSettings } = appState;
 
@@ -272,11 +273,208 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
     }
   };
 
+  // Hidden fixed-size chart rendered offscreen specifically for reliable export capture
+  const ChartExportTarget = () => {
+    if (!chartConfig.xColumn || !chartConfig.yColumn || processedData.length === 0) return null;
+
+    const width = 1000;
+    const height = 500;
+    const commonProps = { data: processedData, width, height, margin: { top: 20, right: 30, left: 20, bottom: 20 } } as any;
+
+    switch (chartConfig.type) {
+      case 'bar':
+        return (
+          <BarChart {...commonProps}>
+            {chartConfig.showGrid && <CartesianGrid strokeDasharray="3 3" />}
+            <XAxis dataKey={chartConfig.xColumn} />
+            <YAxis />
+            <Tooltip content={<CustomTooltip xColumn={chartConfig.xColumn} yColumn={chartConfig.yColumn} />} />
+            {chartConfig.showLegend && <Legend />}
+            <Bar dataKey={chartConfig.yColumn} fill={chartConfig.colors[0]} />
+          </BarChart>
+        );
+      case 'line':
+        return (
+          <LineChart {...commonProps}>
+            {chartConfig.showGrid && <CartesianGrid strokeDasharray="3 3" />}
+            <XAxis dataKey={chartConfig.xColumn} />
+            <YAxis />
+            <Tooltip content={<CustomTooltip xColumn={chartConfig.xColumn} yColumn={chartConfig.yColumn} />} />
+            {chartConfig.showLegend && <Legend />}
+            <Line type="monotone" dataKey={chartConfig.yColumn} stroke={chartConfig.colors[0]} strokeWidth={2} dot={{ fill: chartConfig.colors[0] }} />
+          </LineChart>
+        );
+      case 'scatter':
+        return (
+          <ScatterChart {...commonProps}>
+            {chartConfig.showGrid && <CartesianGrid strokeDasharray="3 3" />}
+            <XAxis dataKey={chartConfig.xColumn} />
+            <YAxis dataKey={chartConfig.yColumn} />
+            <Tooltip content={<CustomScatterTooltip xColumn={chartConfig.xColumn} yColumn={chartConfig.yColumn} />} />
+            {chartConfig.showLegend && <Legend />}
+            <Scatter dataKey={chartConfig.yColumn} fill={chartConfig.colors[0]} />
+          </ScatterChart>
+        );
+      case 'pie':
+        return (
+          <PieChart width={width} height={height}>
+            <Pie data={processedData} dataKey={chartConfig.yColumn} nameKey={chartConfig.xColumn} cx={width / 2} cy={height / 2} outerRadius={Math.min(width, height) / 3} label>
+              {processedData.map((entry, index) => (
+                <Cell key={`cell-${index}`} fill={chartConfig.colors[index % chartConfig.colors.length]} />
+              ))}
+            </Pie>
+            <Tooltip content={<CustomPieTooltip xColumn={chartConfig.xColumn} yColumn={chartConfig.yColumn} />} />
+            {chartConfig.showLegend && <Legend />}
+          </PieChart>
+        );
+      default:
+        return null;
+    }
+  };
+
   const updateExportSettings = (updates: Partial<ExportSettings>) => {
     setAppState(prev => ({
       ...prev,
       exportSettings: { ...prev.exportSettings, ...updates },
     }));
+  };
+
+  const svgToPngDataUrl = async (svg: SVGElement, width: number, height: number, scale: number): Promise<string> => {
+    const cloned = svg.cloneNode(true) as SVGElement;
+    cloned.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    // Ensure explicit dimensions for reliable rendering
+    const targetW = Math.max(1, Math.floor(width * scale));
+    const targetH = Math.max(1, Math.floor(height * scale));
+    cloned.setAttribute('width', String(targetW));
+    cloned.setAttribute('height', String(targetH));
+    if (!cloned.getAttribute('viewBox')) {
+      cloned.setAttribute('viewBox', `0 0 ${Math.max(1, Math.floor(width))} ${Math.max(1, Math.floor(height))}`);
+    }
+    const serialized = new XMLSerializer().serializeToString(cloned);
+    const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const image = new window.Image();
+      image.crossOrigin = 'anonymous';
+      await new Promise((resolve, reject) => {
+        image.onload = resolve as any;
+        image.onerror = reject as any;
+        image.src = url;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Failed to get canvas context');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/png', 1.0);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  // Fallback: use canvg to render SVG to canvas when available (handles complex SVG reliably)
+  const svgToPngWithCanvg = async (svg: SVGElement, width: number, height: number, scale: number): Promise<string | null> => {
+    try {
+      const { Canvg } = await import('canvg');
+      const serialized = new XMLSerializer().serializeToString(svg);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(width * scale));
+      canvas.height = Math.max(1, Math.floor(height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const canvg = Canvg.fromString(ctx as unknown as CanvasRenderingContext2D, serialized, { ignoreMouse: true, ignoreAnimation: true });
+      await canvg.render();
+      return canvas.toDataURL('image/png', 1.0);
+    } catch (e) {
+      return null;
+    }
+  };
+
+  const renderChartFallbackToCanvas = (width: number, height: number): string | null => {
+    try {
+      if (!chartConfig.xColumn || !chartConfig.yColumn) return null;
+      const limited = processedData && processedData.length > 0 ? processedData.slice(0, 50) : [];
+      if (limited.length === 0) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      // Background
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      // Paddings
+      const pad = { top: 30, right: 30, bottom: 50, left: 60 };
+      const plotW = width - pad.left - pad.right;
+      const plotH = height - pad.top - pad.bottom;
+      // Axis
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, pad.top);
+      ctx.lineTo(pad.left, pad.top + plotH);
+      ctx.lineTo(pad.left + plotW, pad.top + plotH);
+      ctx.stroke();
+      // Scales
+      const yValues = limited.map((d: any) => Number(d[chartConfig.yColumn]));
+      const xValues = limited.map((d: any) => String(d[chartConfig.xColumn]));
+      const yMax = Math.max(1, Math.max(...yValues));
+      const toY = (v: number) => pad.top + plotH - (v / yMax) * plotH;
+      const color = chartConfig.colors[0] || '#3B82F6';
+      ctx.fillStyle = color;
+      ctx.strokeStyle = color;
+      switch (chartConfig.type) {
+        case 'bar': {
+          const barGap = 4;
+          const barW = Math.max(1, Math.floor((plotW - barGap * Math.max(0, xValues.length - 1)) / Math.max(1, xValues.length)));
+          xValues.forEach((x, i) => {
+            const val = yValues[i];
+            const xPos = pad.left + i * (barW + barGap);
+            const yPos = toY(val);
+            ctx.fillRect(xPos, yPos, barW, pad.top + plotH - yPos);
+          });
+          break; }
+        case 'line': {
+          ctx.beginPath();
+          xValues.forEach((x, i) => {
+            const val = yValues[i];
+            const xPos = pad.left + (i / Math.max(1, xValues.length - 1)) * plotW;
+            const yPos = toY(val);
+            if (i === 0) ctx.moveTo(xPos, yPos); else ctx.lineTo(xPos, yPos);
+          });
+          ctx.stroke();
+          break; }
+        case 'pie': {
+          const sum = yValues.reduce((a, b) => a + b, 0) || 1;
+          const cx = pad.left + plotW / 2;
+          const cy = pad.top + plotH / 2;
+          const r = Math.min(plotW, plotH) / 3;
+          let start = 0;
+          for (let i = 0; i < yValues.length; i++) {
+            const val = yValues[i];
+            const frac = val / sum;
+            const end = start + frac * Math.PI * 2;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy);
+            ctx.fillStyle = chartConfig.colors[i % chartConfig.colors.length] || color;
+            ctx.arc(cx, cy, r, start, end);
+            ctx.closePath();
+            ctx.fill();
+            start = end;
+          }
+          break; }
+        default: {
+          return null; }
+      }
+      return canvas.toDataURL('image/png', 1.0);
+    } catch {
+      return null;
+    }
   };
 
   const exportToPDF = async () => {
@@ -329,8 +527,9 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
             console.log('Looking for chart on current page...');
           }
 
-          // Enhanced selectors targeting the preview chart in export panel
+          // Enhanced selectors targeting the preview chart in export panel (prefer fixed export target)
           const chartSelectors = [
+            '#export-chart-target svg',
             '.export-chart-preview .recharts-wrapper svg',
             '.export-chart-preview .recharts-wrapper',
             '.export-chart-preview .recharts-responsive-container',
@@ -345,19 +544,31 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
           ];
 
           // Try each selector
-          for (const selector of chartSelectors) {
-            try {
-              const elements = document.querySelectorAll(selector);
-              for (const element of elements) {
-                if (element && element.clientWidth > 0 && element.clientHeight > 0) {
-                  chartElement = element;
-                  console.log(`Found chart with selector: ${selector}`);
-                  break;
+          const explicitTargetEl = exportChartRef.current as unknown as Element | null;
+          if (explicitTargetEl && (explicitTargetEl as HTMLElement).clientWidth > 0 && (explicitTargetEl as HTMLElement).clientHeight > 0) {
+            chartElement = explicitTargetEl;
+          } else {
+            for (const selector of chartSelectors) {
+              try {
+                const elements = document.querySelectorAll(selector);
+                for (const element of elements) {
+                  const el = element as HTMLElement;
+                  const w = el.clientWidth || el.getBoundingClientRect().width;
+                  const h = el.clientHeight || el.getBoundingClientRect().height;
+                  if (el && w > 0 && h > 0) {
+                    chartElement = el;
+                    console.log(`Found chart with selector: ${selector}`);
+                    break;
+                  }
                 }
+                if (chartElement) break;
+              } catch (e) {
+                continue;
               }
-              if (chartElement) break;
-            } catch (e) {
-              continue;
+            }
+            // If not found by query, fallback to explicit target even if offscreen
+            if (!chartElement && explicitTargetEl) {
+              chartElement = explicitTargetEl;
             }
           }
 
@@ -368,7 +579,8 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
             try {
               // Find the best capture element - prioritize the export chart preview
               let captureElement: Element;
-              const exportPreview = chartElement.closest('.export-chart-preview');
+              const explicitTarget = document.getElementById('export-chart-target') || undefined;
+              const exportPreview = explicitTarget || exportChartRef.current || chartElement.closest('.export-chart-preview');
               if (exportPreview) {
                 captureElement = exportPreview;
               } else {
@@ -379,72 +591,90 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
 
               console.log('Attempting to capture element:', captureElement);
 
-              // Try simplified html2canvas approach first
-              const canvas = await html2canvas(captureElement as HTMLElement, {
-                backgroundColor: '#ffffff',
-                scale: 1,
-                useCORS: false, // Disable CORS for better compatibility
-                allowTaint: true,
-                logging: false, // Disable logging to avoid console spam
-                foreignObjectRendering: true, // Enable for better SVG support
-                removeContainer: true, // Remove container after capture
-                width: captureElement.clientWidth,
-                height: captureElement.clientHeight,
-                windowWidth: captureElement.clientWidth,
-                windowHeight: captureElement.clientHeight,
-                x: 0,
-                y: 0,
-                scrollX: 0,
-                scrollY: 0,
-                onclone: (clonedDoc, element) => {
-                  try {
-                    // Force display styles in cloned document
-                    const clonedElement = element;
-                    clonedElement.style.display = 'block';
-                    clonedElement.style.visibility = 'visible';
-                    clonedElement.style.opacity = '1';
-                    clonedElement.style.position = 'static';
+              // Ensure DOM/layout flush before capture
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
-                    // Handle all recharts elements
-                    const rechartElements = clonedDoc.querySelectorAll('[class*="recharts"]');
-                    rechartElements.forEach((el: any) => {
-                      el.style.display = 'block';
-                      el.style.visibility = 'visible';
-                      el.style.opacity = '1';
-                    });
-
-                    // Handle SVG elements specifically
-                    const svgs = clonedDoc.querySelectorAll('svg');
-                    svgs.forEach((svg: any) => {
-                      svg.style.display = 'block';
-                      svg.style.visibility = 'visible';
-                      svg.style.backgroundColor = '#ffffff';
-                      svg.setAttribute('width', svg.getAttribute('width') || '400');
-                      svg.setAttribute('height', svg.getAttribute('height') || '300');
-                    });
-
-                    console.log('Cloned document prepared successfully');
-                  } catch (cloneError) {
-                    console.warn('Error in onclone:', cloneError);
-                  }
+              // Determine scale from quality for sharper output
+              const scaleMap: Record<string, number> = { low: 1, medium: 2, high: 3 };
+              const scale = scaleMap[exportSettings.quality] ?? 2;
+              // Prefer direct SVG serialization if possible (most reliable for Recharts)
+              let imgData: string | null = null;
+              const innerSvgDirect = (captureElement as HTMLElement).querySelector('svg');
+              if (innerSvgDirect) {
+                const r = innerSvgDirect.getBoundingClientRect();
+                let svgW = r.width || Number(innerSvgDirect.getAttribute('width')) || 800;
+                let svgH = r.height || Number(innerSvgDirect.getAttribute('height')) || 300;
+                const viewBox = innerSvgDirect.getAttribute('viewBox');
+                if ((!svgW || !svgH) && viewBox) {
+                  const parts = viewBox.split(/\s+/).map(Number);
+                  if (parts.length === 4) { svgW = parts[2]; svgH = parts[3]; }
                 }
-              });
+                try {
+                  imgData = await svgToPngDataUrl(innerSvgDirect as SVGElement, svgW, svgH, scale);
+                } catch {}
+                // Try canvg if direct SVG serialization fails
+                if (!imgData) {
+                  imgData = await svgToPngWithCanvg(innerSvgDirect as SVGElement, svgW, svgH, scale);
+                }
+              }
 
-              if (canvas && canvas.width > 0 && canvas.height > 0) {
-                const imgData = canvas.toDataURL('image/png', 1.0);
+              // If SVG path didn't work, try html2canvas on container
+              if (!imgData) {
+                try {
+                  const bounds = (captureElement as HTMLElement).getBoundingClientRect();
+                  const targetWidth = Math.max(1, Math.floor(bounds.width || (captureElement as HTMLElement).clientWidth || 800));
+                  const targetHeight = Math.max(1, Math.floor(bounds.height || (captureElement as HTMLElement).clientHeight || 320));
 
-                // Check if image actually contains data
-                if (imgData && imgData !== 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==') {
-                  const maxWidth = exportSettings.pageLayout === 'landscape' ? 250 : 170;
-                  const maxHeight = exportSettings.pageLayout === 'landscape' ? 160 : 200;
+                  const canvas = await html2canvas(captureElement as HTMLElement, {
+                    backgroundColor: '#ffffff',
+                    scale,
+                    useCORS: true,
+                    allowTaint: true,
+                    logging: false,
+                    foreignObjectRendering: false,
+                    removeContainer: true,
+                    width: targetWidth,
+                    height: targetHeight,
+                    windowWidth: Math.max(targetWidth, window.innerWidth),
+                    windowHeight: Math.max(targetHeight, window.innerHeight),
+                  });
 
-                  let imgWidth = maxWidth;
-                  let imgHeight = (canvas.height * imgWidth) / canvas.width;
+                  if (canvas && canvas.width > 1 && canvas.height > 1) {
+                    imgData = canvas.toDataURL('image/png', 1.0);
+                  }
+                } catch (e) {
+                  // keep going to other fallbacks
+                }
+
+                // Final attempt: try inner SVG again if present
+                if (!imgData && innerSvgDirect) {
+                  try {
+                    const r2 = innerSvgDirect.getBoundingClientRect();
+                    const w2 = r2.width || 800; const h2 = r2.height || 300;
+                    imgData = await svgToPngDataUrl(innerSvgDirect as SVGElement, w2, h2, scale);
+                  } catch {}
+                }
+              }
+
+              // Absolute last fallback: draw a simple chart to canvas (no labels), then embed
+              if (!imgData) {
+                imgData = renderChartFallbackToCanvas(1000 * scale, 500 * scale);
+              }
+
+              // Check if image actually contains data
+              if (imgData && imgData !== 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==') {
+                  const pageMaxWidth = exportSettings.pageLayout === 'landscape' ? 250 : 170;
+                  const pageMaxHeight = exportSettings.pageLayout === 'landscape' ? 160 : 200;
+
+                  // Try to infer actual image dimensions from data URL header if possible
+                  let imgWidth = pageMaxWidth;
+                  let imgHeight = pageMaxHeight;
+                  // Fallback: assume 2:1 width:height for landscape charts
+                  imgHeight = Math.min(pageMaxHeight, Math.round(pageMaxWidth / 2));
 
                   // Adjust if height is too large
-                  if (imgHeight > maxHeight) {
-                    imgHeight = maxHeight;
-                    imgWidth = (canvas.width * imgHeight) / canvas.height;
+                  if (imgHeight > pageMaxHeight) {
+                    imgHeight = pageMaxHeight;
                   }
 
                   pdf.addImage(imgData, 'PNG', 20, yPosition, imgWidth, imgHeight);
@@ -453,9 +683,7 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
                 } else {
                   throw new Error('Chart capture produced empty image');
                 }
-              } else {
-                throw new Error('Chart capture failed - empty canvas');
-              }
+              
             } catch (canvasError) {
               console.error('Chart capture failed:', canvasError);
               pdf.setFontSize(12);
@@ -939,6 +1167,13 @@ export default function ExportPanel({ appState, setAppState }: ExportPanelProps)
               </CardContent>
             </Card>
           )}
+
+          {/* Offscreen fixed export target to ensure measurable SVG for capture */}
+          <div style={{ position: 'fixed', left: -10000, top: -10000, width: 1000, height: 500, pointerEvents: 'none', opacity: 0 }}>
+            <div id="export-chart-target" ref={exportChartRef} style={{ width: 1000, height: 500, background: '#ffffff' }}>
+              <ChartExportTarget />
+            </div>
+          </div>
 
           <Card>
             <CardHeader>

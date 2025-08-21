@@ -3,7 +3,7 @@ import { AppState, DataRow } from "@shared/types";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
-import { ChevronLeft, ChevronRight, Search, Trash2, Play, BarChart } from "lucide-react";
+import { ChevronLeft, ChevronRight, Search, Trash2, Play, BarChart, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface DataPreviewProps {
@@ -76,6 +76,51 @@ export default function DataPreview({ appState, setAppState }: DataPreviewProps)
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [lastAction, setLastAction] = useState<string | null>(null);
+
+  const handleDeleteColumn = (column: string) => {
+    if (!dataSet) return;
+    setAppState(prev => {
+      if (!prev.dataSet) return prev;
+      const newHeaders = prev.dataSet.headers.filter(h => h !== column);
+      const newRows = prev.dataSet.rows.map(row => {
+        const { [column]: _omit, ...rest } = row;
+        return rest as DataRow;
+      });
+      return {
+        ...prev,
+        dataSet: {
+          ...prev.dataSet,
+          headers: newHeaders,
+          rows: newRows,
+        }
+      };
+    });
+    setLastAction(`Removed column: ${column}`);
+    setTimeout(() => setLastAction(null), 3000);
+  };
+
+  const handleDeleteRow = (rowToDelete: DataRow) => {
+    if (!dataSet) return;
+    setAppState(prev => {
+      if (!prev.dataSet) return prev;
+      const newRows = prev.dataSet.rows.filter(r => r !== rowToDelete);
+      const next = {
+        ...prev,
+        dataSet: {
+          ...prev.dataSet,
+          rows: newRows,
+          rowCount: newRows.length,
+        }
+      };
+      return next;
+    });
+    // Adjust pagination if needed
+    const newTotal = filteredAndSortedData.length - 1;
+    const maxPage = Math.max(0, Math.ceil(newTotal / ROWS_PER_PAGE) - 1);
+    if (currentPage > maxPage) setCurrentPage(maxPage);
+    setLastAction('Removed 1 row');
+    setTimeout(() => setLastAction(null), 3000);
+  };
 
   const removeEmptyRows = async () => {
     if (!dataSet || !dataSet.rows) return;
@@ -298,14 +343,23 @@ export default function DataPreview({ appState, setAppState }: DataPreviewProps)
           <Table>
             <TableHeader>
               <TableRow>
+                <TableHead className="w-[72px]">Actions</TableHead>
                 {dataSet.headers.map((header) => (
                   <TableHead
                     key={header}
                     className="cursor-pointer hover:bg-muted/50 select-none"
                     onClick={() => handleSort(header)}
                   >
-                    <div className="flex items-center space-x-1">
+                    <div className="flex items-center space-x-2">
                       <span>{header}</span>
+                      <button
+                        type="button"
+                        className="text-muted-foreground hover:text-red-600"
+                        onClick={(e) => { e.stopPropagation(); handleDeleteColumn(header); }}
+                        aria-label={`Remove column ${header}`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
                       {sortColumn === header && (
                         <span className="text-xs">
                           {sortDirection === 'asc' ? '↑' : '↓'}
@@ -319,6 +373,16 @@ export default function DataPreview({ appState, setAppState }: DataPreviewProps)
             <TableBody>
               {paginatedData.map((row, index) => (
                 <TableRow key={index}>
+                  <TableCell className="w-[72px]">
+                    <button
+                      type="button"
+                      className="inline-flex items-center px-2 py-1 text-xs rounded border hover:bg-red-50 dark:hover:bg-red-950/20"
+                      onClick={() => handleDeleteRow(row)}
+                    >
+                      <Trash2 className="w-3 h-3 mr-1" />
+                      Delete
+                    </button>
+                  </TableCell>
                   {dataSet.headers.map((header) => (
                     <TableCell key={header} className="max-w-xs truncate">
                       <span className={cn(
